@@ -3547,6 +3547,13 @@ impl<'ctx> CoreStreamData<'ctx> {
         self.output_stream_params.rate() > 0
     }
 
+    // Whether a liveness listener on `device` is already registered, in either direction.
+    fn has_alive_listener_on(&self, device: AudioObjectID) -> bool {
+        [&self.input_alive_listener, &self.output_alive_listener]
+            .iter()
+            .any(|listener| listener.as_ref().is_some_and(|l| l.device == device))
+    }
+
     fn using_voice_processing_unit(&self) -> bool {
         self.voiceprocessing_unit_handle.is_some()
     }
@@ -4516,13 +4523,17 @@ impl<'ctx> CoreStreamData<'ctx> {
             return Err(r);
         }
 
-        // We have either default_input_listener or input_alive_listener.
+        // Same-device duplex shares the output liveness listener: CoreAudio rejects
+        // registering the same object/address/callback/client-data tuple twice.
+        let has_input_alive_listener = self.input_alive_listener.is_some()
+            || (self.default_input_listener.is_none()
+                && self.has_alive_listener_on(self.input_device.id));
+
+        // We have either default_input_listener or a liveness listener covering input.
         // We cannot have both of them at the same time.
         assert!(
             !self.has_input()
-                || ((self.default_input_listener.is_some() != self.input_alive_listener.is_some())
-                    && (self.default_input_listener.is_some()
-                        || self.input_alive_listener.is_some()))
+                || (self.default_input_listener.is_some() != has_input_alive_listener)
         );
 
         // We have either default_output_listener or output_alive_listener.
@@ -4704,6 +4715,7 @@ impl<'ctx> CoreStreamData<'ctx> {
                 .input_device
                 .flags
                 .contains(device_flags::DEV_SELECTED_DEFAULT)
+                && !self.has_alive_listener_on(self.input_device.id)
             {
                 self.input_alive_listener = Some(device_property_listener::new(
                     self.input_device.id,
