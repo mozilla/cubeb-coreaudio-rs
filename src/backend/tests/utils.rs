@@ -379,6 +379,12 @@ pub fn test_get_devices_in_scope(scope: Scope) -> Vec<AudioObjectID> {
     devices
 }
 
+pub fn test_get_duplex_devices() -> Vec<AudioObjectID> {
+    let mut devices = test_get_devices_in_scope(Scope::Output);
+    devices.retain(|device| test_device_in_scope(*device, Scope::Input));
+    devices
+}
+
 pub fn get_devices_info_in_scope(scope: Scope) -> Vec<TestDeviceInfo> {
     debug_assert_not_running_serially();
     fn print_info(info: &TestDeviceInfo) {

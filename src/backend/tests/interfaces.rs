@@ -4,8 +4,8 @@ use self::itertools::iproduct;
 use super::utils::{
     draining_data_callback, get_devices_info_in_scope, noop_data_callback, state_tracking_cb,
     test_device_channels_in_scope, test_get_default_device, test_get_devices_in_scope,
-    test_object_id_to_devid, test_ops_context_operation, test_ops_stream_operation,
-    test_ops_stream_operation_on_context, Scope, StateCallbackData,
+    test_get_duplex_devices, test_object_id_to_devid, test_ops_context_operation,
+    test_ops_stream_operation, test_ops_stream_operation_on_context, Scope, StateCallbackData,
 };
 use super::*;
 use std::mem::ManuallyDrop;
@@ -1076,6 +1076,68 @@ where
 #[test]
 fn test_ops_stream_init_and_destroy() {
     test_default_output_stream_operation("stream: init and destroy", |_stream| {});
+}
+
+#[test]
+#[ignore = "requires a device with both input and output, e.g. BlackHole"]
+fn test_ops_stream_init_explicit_same_device_duplex() {
+    let devices = test_get_duplex_devices();
+    assert!(
+        !devices.is_empty(),
+        "no device with both input and output (e.g. BlackHole) is available"
+    );
+    // Streams are silently skipped without a default input and output device.
+    assert!(
+        test_get_default_device(Scope::Input).is_some()
+            && test_get_default_device(Scope::Output).is_some(),
+        "a default input and output device is required"
+    );
+    for device in devices {
+        let rate = run_serially(|| get_device_sample_rate(device, DeviceType::OUTPUT))
+            .expect("reading device sample rate");
+        let mut input_params = ffi::cubeb_stream_params {
+            format: ffi::CUBEB_SAMPLE_FLOAT32NE,
+            rate: rate as u32,
+            channels: 1,
+            layout: ffi::CUBEB_LAYOUT_MONO,
+            ..Default::default()
+        };
+        let mut output_params = input_params;
+        for output_device in [ptr::null_mut(), device as ffi::cubeb_devid] {
+            println!("device {device}: explicit input, output {output_device:p}");
+            // Reopen to also check listener cleanup. Never start playback.
+            for _ in 0..2 {
+                test_ops_stream_operation(
+                    "stream: explicit same-device duplex",
+                    device as ffi::cubeb_devid,
+                    &mut input_params,
+                    output_device,
+                    &mut output_params,
+                    256,
+                    Some(noop_data_callback),
+                    None,
+                    ptr::null_mut(),
+                    |stream| {
+                        let data =
+                            unsafe { &(*(stream as *const AudioUnitStream)).core_stream_data };
+                        assert!(data.default_input_listener.is_none());
+                        if output_device.is_null() {
+                            assert!(data.input_alive_listener.is_some());
+                            assert!(data.output_alive_listener.is_none());
+                            assert!(data.default_output_listener.is_some());
+                        } else {
+                            // Shared: one liveness listener, registered on the output side.
+                            assert!(data.input_alive_listener.is_none());
+                            assert_eq!(
+                                data.output_alive_listener.as_ref().map(|l| l.device),
+                                Some(device)
+                            );
+                        }
+                    },
+                );
+            }
+        }
+    }
 }
 
 #[test]
