@@ -1140,6 +1140,117 @@ fn test_ops_stream_init_explicit_same_device_duplex() {
     }
 }
 
+// Open a stream on `device` in the `scope` direction only, and run `operation` on it.
+fn test_ops_one_direction_stream_operation<F>(
+    name: &'static str,
+    context: *mut ffi::cubeb,
+    device: AudioObjectID,
+    scope: Scope,
+    mut params: ffi::cubeb_stream_params,
+    operation: F,
+) where
+    F: FnOnce(*mut ffi::cubeb_stream),
+{
+    let devid = test_object_id_to_devid(context, device, scope.clone().into());
+    let params_ptr: *mut ffi::cubeb_stream_params = &mut params;
+    let (input_device, input_params, output_device, output_params) = match scope {
+        Scope::Input => (devid, params_ptr, ptr::null(), ptr::null_mut()),
+        Scope::Output => (ptr::null(), ptr::null_mut(), devid, params_ptr),
+    };
+    test_ops_stream_operation_on_context(
+        name,
+        context,
+        input_device,
+        input_params,
+        output_device,
+        output_params,
+        256,
+        Some(noop_data_callback),
+        None,
+        ptr::null_mut(),
+        operation,
+    );
+}
+
+// Input and output streams on the same device each get their own liveness listener, since
+// they have different client data. This is the negative control for the shared-listener path.
+#[test]
+#[ignore = "requires a device with both input and output, e.g. BlackHole"]
+fn test_ops_stream_init_explicit_same_device_separate_streams() {
+    let devices = test_get_duplex_devices();
+    assert!(
+        !devices.is_empty(),
+        "no device with both input and output (e.g. BlackHole) is available"
+    );
+    // Streams are silently skipped without a default input and output device.
+    assert!(
+        test_get_default_device(Scope::Input).is_some()
+            && test_get_default_device(Scope::Output).is_some(),
+        "a default input and output device is required"
+    );
+    for device in devices {
+        let rate = run_serially(|| get_device_sample_rate(device, DeviceType::OUTPUT))
+            .expect("reading device sample rate");
+        for (first_scope, second_scope) in
+            [(Scope::Input, Scope::Output), (Scope::Output, Scope::Input)]
+        {
+            println!("device {device}: separate streams, {first_scope:?} first");
+            test_ops_context_operation("context: separate same-device streams", |context| {
+                let params = ffi::cubeb_stream_params {
+                    format: ffi::CUBEB_SAMPLE_FLOAT32NE,
+                    rate: rate as u32,
+                    channels: 1,
+                    layout: ffi::CUBEB_LAYOUT_MONO,
+                    ..Default::default()
+                };
+                // Reopen both streams to check listener cleanup in the same context.
+                for _ in 0..2 {
+                    test_ops_one_direction_stream_operation(
+                        "stream: first separate same-device stream",
+                        context,
+                        device,
+                        first_scope.clone(),
+                        params,
+                        |first| {
+                            // Keep the first stream alive while opening and reopening the
+                            // other direction.
+                            for _ in 0..2 {
+                                test_ops_one_direction_stream_operation(
+                                    "stream: second separate same-device stream",
+                                    context,
+                                    device,
+                                    second_scope.clone(),
+                                    params,
+                                    |second| {
+                                        assert_ne!(first, second);
+                                        for (stream, scope) in
+                                            [(first, &first_scope), (second, &second_scope)]
+                                        {
+                                            let data = unsafe {
+                                                &(*(stream as *const AudioUnitStream))
+                                                    .core_stream_data
+                                            };
+                                            let is_input = *scope == Scope::Input;
+                                            assert_eq!(
+                                                data.input_alive_listener.is_some(),
+                                                is_input
+                                            );
+                                            assert_eq!(
+                                                data.output_alive_listener.is_some(),
+                                                !is_input
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }
+            });
+        }
+    }
+}
+
 #[test]
 fn test_ops_stream_start() {
     test_default_output_stream_operation("stream: start", |stream| {
