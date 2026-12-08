@@ -1391,7 +1391,7 @@ fn create_audiounit(device: &device_info) -> Result<AudioUnit> {
 }
 
 fn get_voiceprocessing_audiounit(
-    shared_voice_processing_unit: &mut SharedVoiceProcessingUnitManager,
+    shared_voice_processing_unit: &SharedVoiceProcessingUnitManager,
     in_device: &device_info,
     out_device: &device_info,
 ) -> Result<OwningHandle<VoiceProcessingUnit>> {
@@ -2600,7 +2600,7 @@ impl SharedVoiceProcessingUnitManager {
 
     // Take an already existing, shared, vpio unit, if one is available.
     #[cfg(test)]
-    fn take(&mut self) -> Result<OwningHandle<VoiceProcessingUnit>> {
+    fn take(&self) -> Result<OwningHandle<VoiceProcessingUnit>> {
         debug_assert_running_serially();
         let mut guard = self.sync_storage.lock().unwrap();
         self.ensure_storage_locked(&mut guard);
@@ -2610,7 +2610,7 @@ impl SharedVoiceProcessingUnitManager {
     }
 
     // Take an already existing, shared, vpio unit, or create one if none are available.
-    fn take_or_create(&mut self) -> Result<OwningHandle<VoiceProcessingUnit>> {
+    fn take_or_create(&self) -> Result<OwningHandle<VoiceProcessingUnit>> {
         debug_assert_running_serially();
         let mut guard = self.sync_storage.lock().unwrap();
         self.ensure_storage_locked(&mut guard);
@@ -2699,7 +2699,7 @@ impl AudioUnitContext {
     }
 
     fn add_devices_changed_listener(
-        &mut self,
+        &self,
         devtype: DeviceType,
         collection_changed_callback: ffi::cubeb_device_collection_changed_callback,
         user_ptr: *mut c_void,
@@ -2707,7 +2707,7 @@ impl AudioUnitContext {
         assert!(devtype.intersects(DeviceType::INPUT | DeviceType::OUTPUT));
         assert!(collection_changed_callback.is_some());
 
-        let context_ptr = self as *mut AudioUnitContext;
+        let context_ptr = self as *const AudioUnitContext as *mut AudioUnitContext;
         let mut devices = self.devices.lock().unwrap();
 
         // Note: second register without unregister first causes 'nope' error.
@@ -2836,12 +2836,12 @@ impl AudioUnitContext {
         Ok(())
     }
 
-    fn remove_devices_changed_listener(&mut self, devtype: DeviceType) -> Result<()> {
+    fn remove_devices_changed_listener(&self, devtype: DeviceType) -> Result<()> {
         if !devtype.intersects(DeviceType::INPUT | DeviceType::OUTPUT) {
             return Err(Error::InvalidParameter);
         }
 
-        let context_ptr = self as *mut AudioUnitContext;
+        let context_ptr = self as *const AudioUnitContext as *mut AudioUnitContext;
         let mut devices = self.devices.lock().unwrap();
 
         if devtype.contains(DeviceType::INPUT) {
@@ -2924,6 +2924,11 @@ impl AudioUnitContext {
         }
     }
 }
+
+const SUPPORTED_INPUT_PROCESSING_PARAMS: InputProcessingParams =
+    InputProcessingParams::ECHO_CANCELLATION
+        .union(InputProcessingParams::NOISE_SUPPRESSION)
+        .union(InputProcessingParams::AUTOMATIC_GAIN_CONTROL);
 
 impl ContextOps for AudioUnitContext {
     fn init(_context_name: Option<&CStr>) -> Result<Box<Self>> {
@@ -3022,9 +3027,7 @@ impl ContextOps for AudioUnitContext {
             .unwrap()
     }
     fn supported_input_processing_params(&mut self) -> Result<InputProcessingParams> {
-        Ok(InputProcessingParams::ECHO_CANCELLATION
-            | InputProcessingParams::NOISE_SUPPRESSION
-            | InputProcessingParams::AUTOMATIC_GAIN_CONTROL)
+        Ok(SUPPORTED_INPUT_PROCESSING_PARAMS)
     }
     fn enumerate_devices(&mut self, devtype: DeviceType) -> Result<Box<[DeviceInfo]>> {
         let intern = self.devids.clone();
@@ -3187,7 +3190,7 @@ impl ContextOps for AudioUnitContext {
             .run_sync(|| {
                 boxed_stream
                     .core_stream_data
-                    .setup(&mut boxed_stream.context.shared_voice_processing_unit)
+                    .setup(&boxed_stream.context.shared_voice_processing_unit)
             })
             .unwrap();
         if let Err(r) = result {
@@ -3662,7 +3665,7 @@ impl<'ctx> CoreStreamData<'ctx> {
 
     fn create_audiounits(
         &mut self,
-        shared_voice_processing_unit: &mut SharedVoiceProcessingUnitManager,
+        shared_voice_processing_unit: &SharedVoiceProcessingUnitManager,
     ) -> Result<(device_info, device_info)> {
         self.debug_assert_is_on_stream_queue();
         let should_use_voice_processing_unit = self.has_input()
@@ -3836,7 +3839,7 @@ impl<'ctx> CoreStreamData<'ctx> {
     #[allow(clippy::cognitive_complexity)] // TODO: Refactoring.
     fn setup(
         &mut self,
-        shared_voice_processing_unit: &mut SharedVoiceProcessingUnitManager,
+        shared_voice_processing_unit: &SharedVoiceProcessingUnitManager,
     ) -> Result<()> {
         self.debug_assert_is_on_stream_queue();
         if self
@@ -4931,7 +4934,7 @@ struct OutputCallbackTimingData {
 #[repr(C)]
 #[derive(Debug)]
 struct AudioUnitStream<'ctx> {
-    context: &'ctx mut AudioUnitContext,
+    context: &'ctx AudioUnitContext,
     user_ptr: *mut c_void,
     // Task queue for the stream.
     queue: Queue,
@@ -4970,7 +4973,7 @@ struct AudioUnitStream<'ctx> {
 
 impl<'ctx> AudioUnitStream<'ctx> {
     fn new(
-        context: &'ctx mut AudioUnitContext,
+        context: &'ctx AudioUnitContext,
         user_ptr: *mut c_void,
         data_callback: ffi::cubeb_data_callback,
         state_callback: ffi::cubeb_state_callback,
@@ -5115,7 +5118,7 @@ impl<'ctx> AudioUnitStream<'ctx> {
 
         cubeb_log!("Reinit: setup");
         self.core_stream_data
-            .setup(&mut self.context.shared_voice_processing_unit)
+            .setup(&self.context.shared_voice_processing_unit)
             .inspect_err(|_| {
                 cubeb_log!("({:p}) Setup failed.", self.core_stream_data.stm_ptr);
             })?;
@@ -5435,13 +5438,7 @@ impl StreamOps for AudioUnitStream<'_> {
             return Err(Error::InvalidParameter);
         }
 
-        if self
-            .context
-            .supported_input_processing_params()
-            .unwrap()
-            .intersection(params)
-            != params
-        {
+        if SUPPORTED_INPUT_PROCESSING_PARAMS.intersection(params) != params {
             return Err(Error::InvalidParameter);
         }
 

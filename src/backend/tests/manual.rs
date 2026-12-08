@@ -489,8 +489,7 @@ fn test_stream_tester() {
                  \t5) Toggle Voice Isolation\n\
                  \t6) Set All\n\
                  \t0) Done",
-                stm.context.supported_input_processing_params().unwrap(),
-                params
+                SUPPORTED_INPUT_PROCESSING_PARAMS, params
             );
             let mut input = String::new();
             let _ = io::stdin().read_line(&mut input);
