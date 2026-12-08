@@ -49,7 +49,7 @@ jobs:
 
     - name: Test denied microphone access
       timeout-minutes: 3
-      run: bash .github/run_microphone_permission_test.sh
+      run: bash .github/run_permission_denied_test.sh
 
     - name: Regular Test
       run: sh run_tests.sh
