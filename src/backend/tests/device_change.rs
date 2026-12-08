@@ -173,7 +173,10 @@ fn test_switch_device_in_scope_while_paused(scope: Scope) {
         // the setup this can take some time so we sleep a bit to not hammer the main thread.
         let mut switched = false;
         while !switched {
-            switched = stm.queue.run_sync(|| stm.delayed_reinit).unwrap();
+            switched = stm
+                .queue
+                .run_sync(|| stm.delayed_reinit.load(Ordering::SeqCst))
+                .unwrap();
             if !switched {
                 let ten_millis = time::Duration::from_millis(10);
                 thread::sleep(ten_millis);

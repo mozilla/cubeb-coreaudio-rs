@@ -52,7 +52,7 @@ use std::os::raw::{c_uint, c_void};
 use std::ptr;
 use std::slice;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
@@ -4949,7 +4949,8 @@ struct AudioUnitStream<'ctx> {
     stopped: AtomicBool,
     draining: AtomicBool,
     reinit_pending: AtomicBool,
-    delayed_reinit: bool,
+    // Only accessed on the stream's queue.
+    delayed_reinit: AtomicBool,
     destroy_pending: AtomicBool,
     // Latency requested by the user.
     latency_frames: u32,
@@ -4959,9 +4960,9 @@ struct AudioUnitStream<'ctx> {
     // Total latency: the latency of the device + the OS latency
     total_output_latency_frames: AtomicU32,
     total_input_latency_frames: AtomicU32,
-    output_callback_timing_data_read: triple_buffer::Output<OutputCallbackTimingData>,
+    output_callback_timing_data_read: Mutex<triple_buffer::Output<OutputCallbackTimingData>>,
     output_callback_timing_data_write: triple_buffer::Input<OutputCallbackTimingData>,
-    prev_position: u64,
+    prev_position: AtomicU64,
     // This is true if a device change callback is currently running.
     switching_device: AtomicBool,
     core_stream_data: CoreStreamData<'ctx>,
@@ -4997,7 +4998,7 @@ impl<'ctx> AudioUnitStream<'ctx> {
             stopped: AtomicBool::new(true),
             draining: AtomicBool::new(false),
             reinit_pending: AtomicBool::new(false),
-            delayed_reinit: false,
+            delayed_reinit: AtomicBool::new(false),
             destroy_pending: AtomicBool::new(false),
             latency_frames,
             output_device_latency_frames: AtomicU32::new(0),
@@ -5005,8 +5006,8 @@ impl<'ctx> AudioUnitStream<'ctx> {
             total_output_latency_frames: AtomicU32::new(0),
             total_input_latency_frames: AtomicU32::new(0),
             output_callback_timing_data_write,
-            output_callback_timing_data_read,
-            prev_position: 0,
+            output_callback_timing_data_read: Mutex::new(output_callback_timing_data_read),
+            prev_position: AtomicU64::new(0),
             switching_device: AtomicBool::new(false),
             core_stream_data: CoreStreamData::default(),
         }
@@ -5058,7 +5059,7 @@ impl<'ctx> AudioUnitStream<'ctx> {
 
         if self.stopped.load(Ordering::SeqCst) {
             // Something stopped the stream, reinit on next start
-            self.delayed_reinit = true;
+            self.delayed_reinit.store(true, Ordering::SeqCst);
             return Ok(());
         }
 
@@ -5258,7 +5259,7 @@ impl StreamOps for AudioUnitStream<'_> {
             .run_sync(|| -> Result<()> {
                 // Need reinitialization: device was changed when paused. It will be started after
                 // reinit because self.stopped is false.
-                if self.delayed_reinit {
+                if self.delayed_reinit.load(Ordering::SeqCst) {
                     let rv = self.reinit().inspect_err(|_| {
                         cubeb_log!(
                             "({:p}) delayed reinit during start failed.",
@@ -5271,7 +5272,7 @@ impl StreamOps for AudioUnitStream<'_> {
                         self.draining.store(was_draining, Ordering::SeqCst);
                         return rv;
                     }
-                    self.delayed_reinit = false;
+                    self.delayed_reinit.store(false, Ordering::SeqCst);
                     Ok(())
                 } else {
                     // Execute start in serial queue to avoid racing with destroy or reinit.
@@ -5316,7 +5317,12 @@ impl StreamOps for AudioUnitStream<'_> {
             frames_queued,
             timestamp,
             buffer_size,
-        } = self.output_callback_timing_data_read.read().clone();
+        } = self
+            .output_callback_timing_data_read
+            .lock()
+            .unwrap()
+            .read()
+            .clone();
         let total_output_latency_frames =
             u64::from(self.total_output_latency_frames.load(Ordering::SeqCst));
         // If output latency is available, take it into account. Otherwise, use the number of
@@ -5344,10 +5350,7 @@ impl StreamOps for AudioUnitStream<'_> {
         };
 
         // Ensure mononicity of the clock even when changing output device.
-        if position > self.prev_position {
-            self.prev_position = position;
-        }
-        Ok(self.prev_position)
+        Ok(position.max(self.prev_position.fetch_max(position, Ordering::SeqCst)))
     }
     #[cfg(target_os = "ios")]
     fn latency(&mut self) -> Result<u32> {
