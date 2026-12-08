@@ -52,7 +52,7 @@ use std::os::raw::{c_uint, c_void};
 use std::ptr;
 use std::slice;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
@@ -1391,7 +1391,7 @@ fn create_audiounit(device: &device_info) -> Result<AudioUnit> {
 }
 
 fn get_voiceprocessing_audiounit(
-    shared_voice_processing_unit: &mut SharedVoiceProcessingUnitManager,
+    shared_voice_processing_unit: &SharedVoiceProcessingUnitManager,
     in_device: &device_info,
     out_device: &device_info,
 ) -> Result<OwningHandle<VoiceProcessingUnit>> {
@@ -2600,7 +2600,7 @@ impl SharedVoiceProcessingUnitManager {
 
     // Take an already existing, shared, vpio unit, if one is available.
     #[cfg(test)]
-    fn take(&mut self) -> Result<OwningHandle<VoiceProcessingUnit>> {
+    fn take(&self) -> Result<OwningHandle<VoiceProcessingUnit>> {
         debug_assert_running_serially();
         let mut guard = self.sync_storage.lock().unwrap();
         self.ensure_storage_locked(&mut guard);
@@ -2610,7 +2610,7 @@ impl SharedVoiceProcessingUnitManager {
     }
 
     // Take an already existing, shared, vpio unit, or create one if none are available.
-    fn take_or_create(&mut self) -> Result<OwningHandle<VoiceProcessingUnit>> {
+    fn take_or_create(&self) -> Result<OwningHandle<VoiceProcessingUnit>> {
         debug_assert_running_serially();
         let mut guard = self.sync_storage.lock().unwrap();
         self.ensure_storage_locked(&mut guard);
@@ -2699,7 +2699,7 @@ impl AudioUnitContext {
     }
 
     fn add_devices_changed_listener(
-        &mut self,
+        &self,
         devtype: DeviceType,
         collection_changed_callback: ffi::cubeb_device_collection_changed_callback,
         user_ptr: *mut c_void,
@@ -2707,7 +2707,7 @@ impl AudioUnitContext {
         assert!(devtype.intersects(DeviceType::INPUT | DeviceType::OUTPUT));
         assert!(collection_changed_callback.is_some());
 
-        let context_ptr = self as *mut AudioUnitContext;
+        let context_ptr = self as *const AudioUnitContext as *mut AudioUnitContext;
         let mut devices = self.devices.lock().unwrap();
 
         // Note: second register without unregister first causes 'nope' error.
@@ -2836,12 +2836,12 @@ impl AudioUnitContext {
         Ok(())
     }
 
-    fn remove_devices_changed_listener(&mut self, devtype: DeviceType) -> Result<()> {
+    fn remove_devices_changed_listener(&self, devtype: DeviceType) -> Result<()> {
         if !devtype.intersects(DeviceType::INPUT | DeviceType::OUTPUT) {
             return Err(Error::InvalidParameter);
         }
 
-        let context_ptr = self as *mut AudioUnitContext;
+        let context_ptr = self as *const AudioUnitContext as *mut AudioUnitContext;
         let mut devices = self.devices.lock().unwrap();
 
         if devtype.contains(DeviceType::INPUT) {
@@ -2924,6 +2924,11 @@ impl AudioUnitContext {
         }
     }
 }
+
+const SUPPORTED_INPUT_PROCESSING_PARAMS: InputProcessingParams =
+    InputProcessingParams::ECHO_CANCELLATION
+        .union(InputProcessingParams::NOISE_SUPPRESSION)
+        .union(InputProcessingParams::AUTOMATIC_GAIN_CONTROL);
 
 impl ContextOps for AudioUnitContext {
     fn init(_context_name: Option<&CStr>) -> Result<Box<Self>> {
@@ -3022,9 +3027,7 @@ impl ContextOps for AudioUnitContext {
             .unwrap()
     }
     fn supported_input_processing_params(&mut self) -> Result<InputProcessingParams> {
-        Ok(InputProcessingParams::ECHO_CANCELLATION
-            | InputProcessingParams::NOISE_SUPPRESSION
-            | InputProcessingParams::AUTOMATIC_GAIN_CONTROL)
+        Ok(SUPPORTED_INPUT_PROCESSING_PARAMS)
     }
     fn enumerate_devices(&mut self, devtype: DeviceType) -> Result<Box<[DeviceInfo]>> {
         let intern = self.devids.clone();
@@ -3187,7 +3190,7 @@ impl ContextOps for AudioUnitContext {
             .run_sync(|| {
                 boxed_stream
                     .core_stream_data
-                    .setup(&mut boxed_stream.context.shared_voice_processing_unit)
+                    .setup(&boxed_stream.context.shared_voice_processing_unit)
             })
             .unwrap();
         if let Err(r) = result {
@@ -3662,7 +3665,7 @@ impl<'ctx> CoreStreamData<'ctx> {
 
     fn create_audiounits(
         &mut self,
-        shared_voice_processing_unit: &mut SharedVoiceProcessingUnitManager,
+        shared_voice_processing_unit: &SharedVoiceProcessingUnitManager,
     ) -> Result<(device_info, device_info)> {
         self.debug_assert_is_on_stream_queue();
         let should_use_voice_processing_unit = self.has_input()
@@ -3836,7 +3839,7 @@ impl<'ctx> CoreStreamData<'ctx> {
     #[allow(clippy::cognitive_complexity)] // TODO: Refactoring.
     fn setup(
         &mut self,
-        shared_voice_processing_unit: &mut SharedVoiceProcessingUnitManager,
+        shared_voice_processing_unit: &SharedVoiceProcessingUnitManager,
     ) -> Result<()> {
         self.debug_assert_is_on_stream_queue();
         if self
@@ -4931,7 +4934,7 @@ struct OutputCallbackTimingData {
 #[repr(C)]
 #[derive(Debug)]
 struct AudioUnitStream<'ctx> {
-    context: &'ctx mut AudioUnitContext,
+    context: &'ctx AudioUnitContext,
     user_ptr: *mut c_void,
     // Task queue for the stream.
     queue: Queue,
@@ -4949,7 +4952,8 @@ struct AudioUnitStream<'ctx> {
     stopped: AtomicBool,
     draining: AtomicBool,
     reinit_pending: AtomicBool,
-    delayed_reinit: bool,
+    // Only accessed on the stream's queue.
+    delayed_reinit: AtomicBool,
     destroy_pending: AtomicBool,
     // Latency requested by the user.
     latency_frames: u32,
@@ -4959,9 +4963,9 @@ struct AudioUnitStream<'ctx> {
     // Total latency: the latency of the device + the OS latency
     total_output_latency_frames: AtomicU32,
     total_input_latency_frames: AtomicU32,
-    output_callback_timing_data_read: triple_buffer::Output<OutputCallbackTimingData>,
+    output_callback_timing_data_read: Mutex<triple_buffer::Output<OutputCallbackTimingData>>,
     output_callback_timing_data_write: triple_buffer::Input<OutputCallbackTimingData>,
-    prev_position: u64,
+    prev_position: AtomicU64,
     // This is true if a device change callback is currently running.
     switching_device: AtomicBool,
     core_stream_data: CoreStreamData<'ctx>,
@@ -4969,7 +4973,7 @@ struct AudioUnitStream<'ctx> {
 
 impl<'ctx> AudioUnitStream<'ctx> {
     fn new(
-        context: &'ctx mut AudioUnitContext,
+        context: &'ctx AudioUnitContext,
         user_ptr: *mut c_void,
         data_callback: ffi::cubeb_data_callback,
         state_callback: ffi::cubeb_state_callback,
@@ -4997,7 +5001,7 @@ impl<'ctx> AudioUnitStream<'ctx> {
             stopped: AtomicBool::new(true),
             draining: AtomicBool::new(false),
             reinit_pending: AtomicBool::new(false),
-            delayed_reinit: false,
+            delayed_reinit: AtomicBool::new(false),
             destroy_pending: AtomicBool::new(false),
             latency_frames,
             output_device_latency_frames: AtomicU32::new(0),
@@ -5005,8 +5009,8 @@ impl<'ctx> AudioUnitStream<'ctx> {
             total_output_latency_frames: AtomicU32::new(0),
             total_input_latency_frames: AtomicU32::new(0),
             output_callback_timing_data_write,
-            output_callback_timing_data_read,
-            prev_position: 0,
+            output_callback_timing_data_read: Mutex::new(output_callback_timing_data_read),
+            prev_position: AtomicU64::new(0),
             switching_device: AtomicBool::new(false),
             core_stream_data: CoreStreamData::default(),
         }
@@ -5058,7 +5062,7 @@ impl<'ctx> AudioUnitStream<'ctx> {
 
         if self.stopped.load(Ordering::SeqCst) {
             // Something stopped the stream, reinit on next start
-            self.delayed_reinit = true;
+            self.delayed_reinit.store(true, Ordering::SeqCst);
             return Ok(());
         }
 
@@ -5114,7 +5118,7 @@ impl<'ctx> AudioUnitStream<'ctx> {
 
         cubeb_log!("Reinit: setup");
         self.core_stream_data
-            .setup(&mut self.context.shared_voice_processing_unit)
+            .setup(&self.context.shared_voice_processing_unit)
             .inspect_err(|_| {
                 cubeb_log!("({:p}) Setup failed.", self.core_stream_data.stm_ptr);
             })?;
@@ -5258,7 +5262,7 @@ impl StreamOps for AudioUnitStream<'_> {
             .run_sync(|| -> Result<()> {
                 // Need reinitialization: device was changed when paused. It will be started after
                 // reinit because self.stopped is false.
-                if self.delayed_reinit {
+                if self.delayed_reinit.load(Ordering::SeqCst) {
                     let rv = self.reinit().inspect_err(|_| {
                         cubeb_log!(
                             "({:p}) delayed reinit during start failed.",
@@ -5271,7 +5275,7 @@ impl StreamOps for AudioUnitStream<'_> {
                         self.draining.store(was_draining, Ordering::SeqCst);
                         return rv;
                     }
-                    self.delayed_reinit = false;
+                    self.delayed_reinit.store(false, Ordering::SeqCst);
                     Ok(())
                 } else {
                     // Execute start in serial queue to avoid racing with destroy or reinit.
@@ -5316,7 +5320,12 @@ impl StreamOps for AudioUnitStream<'_> {
             frames_queued,
             timestamp,
             buffer_size,
-        } = self.output_callback_timing_data_read.read().clone();
+        } = self
+            .output_callback_timing_data_read
+            .lock()
+            .unwrap()
+            .read()
+            .clone();
         let total_output_latency_frames =
             u64::from(self.total_output_latency_frames.load(Ordering::SeqCst));
         // If output latency is available, take it into account. Otherwise, use the number of
@@ -5344,10 +5353,7 @@ impl StreamOps for AudioUnitStream<'_> {
         };
 
         // Ensure mononicity of the clock even when changing output device.
-        if position > self.prev_position {
-            self.prev_position = position;
-        }
-        Ok(self.prev_position)
+        Ok(position.max(self.prev_position.fetch_max(position, Ordering::SeqCst)))
     }
     #[cfg(target_os = "ios")]
     fn latency(&mut self) -> Result<u32> {
@@ -5399,86 +5405,79 @@ impl StreamOps for AudioUnitStream<'_> {
         Err(Error::NotSupported)
     }
     fn set_input_mute(&mut self, mute: bool) -> Result<()> {
-        if self.core_stream_data.input_unit.is_null() {
-            return Err(Error::InvalidParameter);
-        }
+        // Run entirely in the serial queue: reinit and destroy read and replace the units and
+        // read input_mute there.
+        self.queue
+            .clone()
+            .run_sync(|| {
+                if self.core_stream_data.input_unit.is_null() {
+                    return Err(Error::InvalidParameter);
+                }
 
-        if !self.core_stream_data.using_voice_processing_unit() {
-            return Err(Error::Error);
-        }
+                if !self.core_stream_data.using_voice_processing_unit() {
+                    return Err(Error::Error);
+                }
 
-        // Execute set_input_mute in serial queue to avoid racing with destroy or reinit.
-        let mut result = Err(Error::Error);
-        let set = &mut result;
-        let stream = &self;
-        self.queue.run_sync(move || {
-            *set = set_input_mute(stream.core_stream_data.input_unit, mute);
-        });
-
-        result?;
+                set_input_mute(self.core_stream_data.input_unit, mute)?;
+                self.core_stream_data.input_mute = mute;
+                Ok(())
+            })
+            .unwrap_or(Err(Error::Error))?;
 
         cubeb_log!(
             "Cubeb stream ({:p}) set input mute to {}.",
             self as *const AudioUnitStream,
             mute
         );
-        self.core_stream_data.input_mute = mute;
         Ok(())
     }
     fn set_input_processing_params(&mut self, params: InputProcessingParams) -> Result<()> {
-        // CUBEB_ERROR_INVALID_PARAMETER if a given param is not supported by
-        // this backend, or if this stream does not have an input device
-        if self.core_stream_data.input_unit.is_null() {
-            return Err(Error::InvalidParameter);
-        }
+        // Run entirely in the serial queue: reinit and destroy read and replace the units and
+        // read input_processing_params there.
+        let deferred = self
+            .queue
+            .clone()
+            .run_sync(|| {
+                // CUBEB_ERROR_INVALID_PARAMETER if a given param is not supported by
+                // this backend, or if this stream does not have an input device
+                if self.core_stream_data.input_unit.is_null() {
+                    return Err(Error::InvalidParameter);
+                }
 
-        if self
-            .context
-            .supported_input_processing_params()
-            .unwrap()
-            .intersection(params)
-            != params
-        {
-            return Err(Error::InvalidParameter);
-        }
+                if SUPPORTED_INPUT_PROCESSING_PARAMS.intersection(params) != params {
+                    return Err(Error::InvalidParameter);
+                }
 
-        // AEC and NS are active as soon as VPIO is not bypassed, therefore the only combinations
-        // of those we can explicitly support are {} and {aec, ns}.
-        let aec = params.contains(InputProcessingParams::ECHO_CANCELLATION);
-        let ns = params.contains(InputProcessingParams::NOISE_SUPPRESSION);
-        if aec != ns {
-            // No control to turn on AEC without NS or vice versa.
-            cubeb_log!(
-                "Cubeb stream ({:p}) couldn't set input processing params {:?}. AEC != NS.",
-                self as *const AudioUnitStream,
-                params
-            );
-            return Err(Error::Error);
-        }
+                // AEC and NS are active as soon as VPIO is not bypassed, therefore the only
+                // combinations of those we can explicitly support are {} and {aec, ns}.
+                let aec = params.contains(InputProcessingParams::ECHO_CANCELLATION);
+                let ns = params.contains(InputProcessingParams::NOISE_SUPPRESSION);
+                if aec != ns {
+                    // No control to turn on AEC without NS or vice versa.
+                    cubeb_log!(
+                        "Cubeb stream ({:p}) couldn't set input processing params {:?}. AEC != NS.",
+                        self as *const AudioUnitStream,
+                        params
+                    );
+                    return Err(Error::Error);
+                }
 
-        // CUBEB_ERROR if params could not be applied
-        //   note: only works with VoiceProcessingIO
-        if !self.core_stream_data.using_voice_processing_unit() {
-            return Err(Error::Error);
-        }
+                // CUBEB_ERROR if params could not be applied
+                //   note: only works with VoiceProcessingIO
+                if !self.core_stream_data.using_voice_processing_unit() {
+                    return Err(Error::Error);
+                }
 
-        // Execute set_input_processing_params in serial queue to avoid racing with destroy or reinit.
-        let mut result = Err(Error::Error);
-        let result_ = &mut result;
-        let mut deferred = false;
-        let deferred_ = &mut deferred;
-        let stream = &self;
-        self.queue.run_sync(move || {
-            if stream.core_stream_data.units_running {
-                *deferred_ = true;
-                *result_ = Ok(());
-            } else {
-                *deferred_ = false;
-                *result_ = set_input_processing_params(stream.core_stream_data.input_unit, params);
-            }
-        });
-
-        result?;
+                // While the units run, start_audiounits applies input_processing_params the
+                // next time they are started.
+                let deferred = self.core_stream_data.units_running;
+                if !deferred {
+                    set_input_processing_params(self.core_stream_data.input_unit, params)?;
+                }
+                self.core_stream_data.input_processing_params = params;
+                Ok(deferred)
+            })
+            .unwrap_or(Err(Error::Error))?;
 
         cubeb_log!(
             "Cubeb stream ({:p}) {} input processing params {:?}.",
@@ -5486,7 +5485,6 @@ impl StreamOps for AudioUnitStream<'_> {
             if deferred { "deferred" } else { "set" },
             params
         );
-        self.core_stream_data.input_processing_params = params;
         Ok(())
     }
     #[cfg(target_os = "ios")]
