@@ -4513,10 +4513,7 @@ impl<'ctx> CoreStreamData<'ctx> {
         // We cannot have both of them at the same time.
         assert!(
             !self.has_output()
-                || ((self.default_output_listener.is_some()
-                    != self.output_alive_listener.is_some())
-                    && (self.default_output_listener.is_some()
-                        || self.output_alive_listener.is_some()))
+                || (self.default_output_listener.is_some() != self.output_alive_listener.is_some())
         );
 
         Ok(())
