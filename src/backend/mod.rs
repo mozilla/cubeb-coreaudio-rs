@@ -5405,80 +5405,79 @@ impl StreamOps for AudioUnitStream<'_> {
         Err(Error::NotSupported)
     }
     fn set_input_mute(&mut self, mute: bool) -> Result<()> {
-        if self.core_stream_data.input_unit.is_null() {
-            return Err(Error::InvalidParameter);
-        }
+        // Run entirely in the serial queue: reinit and destroy read and replace the units and
+        // read input_mute there.
+        self.queue
+            .clone()
+            .run_sync(|| {
+                if self.core_stream_data.input_unit.is_null() {
+                    return Err(Error::InvalidParameter);
+                }
 
-        if !self.core_stream_data.using_voice_processing_unit() {
-            return Err(Error::Error);
-        }
+                if !self.core_stream_data.using_voice_processing_unit() {
+                    return Err(Error::Error);
+                }
 
-        // Execute set_input_mute in serial queue to avoid racing with destroy or reinit.
-        let mut result = Err(Error::Error);
-        let set = &mut result;
-        let stream = &self;
-        self.queue.run_sync(move || {
-            *set = set_input_mute(stream.core_stream_data.input_unit, mute);
-        });
-
-        result?;
+                set_input_mute(self.core_stream_data.input_unit, mute)?;
+                self.core_stream_data.input_mute = mute;
+                Ok(())
+            })
+            .unwrap_or(Err(Error::Error))?;
 
         cubeb_log!(
             "Cubeb stream ({:p}) set input mute to {}.",
             self as *const AudioUnitStream,
             mute
         );
-        self.core_stream_data.input_mute = mute;
         Ok(())
     }
     fn set_input_processing_params(&mut self, params: InputProcessingParams) -> Result<()> {
-        // CUBEB_ERROR_INVALID_PARAMETER if a given param is not supported by
-        // this backend, or if this stream does not have an input device
-        if self.core_stream_data.input_unit.is_null() {
-            return Err(Error::InvalidParameter);
-        }
+        // Run entirely in the serial queue: reinit and destroy read and replace the units and
+        // read input_processing_params there.
+        let deferred = self
+            .queue
+            .clone()
+            .run_sync(|| {
+                // CUBEB_ERROR_INVALID_PARAMETER if a given param is not supported by
+                // this backend, or if this stream does not have an input device
+                if self.core_stream_data.input_unit.is_null() {
+                    return Err(Error::InvalidParameter);
+                }
 
-        if SUPPORTED_INPUT_PROCESSING_PARAMS.intersection(params) != params {
-            return Err(Error::InvalidParameter);
-        }
+                if SUPPORTED_INPUT_PROCESSING_PARAMS.intersection(params) != params {
+                    return Err(Error::InvalidParameter);
+                }
 
-        // AEC and NS are active as soon as VPIO is not bypassed, therefore the only combinations
-        // of those we can explicitly support are {} and {aec, ns}.
-        let aec = params.contains(InputProcessingParams::ECHO_CANCELLATION);
-        let ns = params.contains(InputProcessingParams::NOISE_SUPPRESSION);
-        if aec != ns {
-            // No control to turn on AEC without NS or vice versa.
-            cubeb_log!(
-                "Cubeb stream ({:p}) couldn't set input processing params {:?}. AEC != NS.",
-                self as *const AudioUnitStream,
-                params
-            );
-            return Err(Error::Error);
-        }
+                // AEC and NS are active as soon as VPIO is not bypassed, therefore the only
+                // combinations of those we can explicitly support are {} and {aec, ns}.
+                let aec = params.contains(InputProcessingParams::ECHO_CANCELLATION);
+                let ns = params.contains(InputProcessingParams::NOISE_SUPPRESSION);
+                if aec != ns {
+                    // No control to turn on AEC without NS or vice versa.
+                    cubeb_log!(
+                        "Cubeb stream ({:p}) couldn't set input processing params {:?}. AEC != NS.",
+                        self as *const AudioUnitStream,
+                        params
+                    );
+                    return Err(Error::Error);
+                }
 
-        // CUBEB_ERROR if params could not be applied
-        //   note: only works with VoiceProcessingIO
-        if !self.core_stream_data.using_voice_processing_unit() {
-            return Err(Error::Error);
-        }
+                // CUBEB_ERROR if params could not be applied
+                //   note: only works with VoiceProcessingIO
+                if !self.core_stream_data.using_voice_processing_unit() {
+                    return Err(Error::Error);
+                }
 
-        // Execute set_input_processing_params in serial queue to avoid racing with destroy or reinit.
-        let mut result = Err(Error::Error);
-        let result_ = &mut result;
-        let mut deferred = false;
-        let deferred_ = &mut deferred;
-        let stream = &self;
-        self.queue.run_sync(move || {
-            if stream.core_stream_data.units_running {
-                *deferred_ = true;
-                *result_ = Ok(());
-            } else {
-                *deferred_ = false;
-                *result_ = set_input_processing_params(stream.core_stream_data.input_unit, params);
-            }
-        });
-
-        result?;
+                // While the units run, start_audiounits applies input_processing_params the
+                // next time they are started.
+                let deferred = self.core_stream_data.units_running;
+                if !deferred {
+                    set_input_processing_params(self.core_stream_data.input_unit, params)?;
+                }
+                self.core_stream_data.input_processing_params = params;
+                Ok(deferred)
+            })
+            .unwrap_or(Err(Error::Error))?;
 
         cubeb_log!(
             "Cubeb stream ({:p}) {} input processing params {:?}.",
@@ -5486,7 +5485,6 @@ impl StreamOps for AudioUnitStream<'_> {
             if deferred { "deferred" } else { "set" },
             params
         );
-        self.core_stream_data.input_processing_params = params;
         Ok(())
     }
     #[cfg(target_os = "ios")]
