@@ -1140,6 +1140,19 @@ fn test_ops_stream_init_and_destroy() {
     test_default_output_stream_operation("stream: init and destroy", |_stream| {});
 }
 
+fn assert_shared_device_alive_listener(stream: *mut ffi::cubeb_stream, device: AudioObjectID) {
+    let data = unsafe { &(*(stream as *const AudioUnitStream)).core_stream_data };
+    assert!(data.default_input_listener.is_none());
+    assert!(data.default_output_listener.is_none());
+    assert!(data.input_alive_listener.is_none());
+    assert_eq!(
+        data.output_alive_listener
+            .as_ref()
+            .map(|listener| listener.device),
+        Some(device)
+    );
+}
+
 #[test]
 #[ignore = "requires a device with both input and output, e.g. BlackHole"]
 fn test_ops_stream_init_explicit_same_device_duplex() {
@@ -1180,20 +1193,15 @@ fn test_ops_stream_init_explicit_same_device_duplex() {
                     None,
                     ptr::null_mut(),
                     |stream| {
-                        let data =
-                            unsafe { &(*(stream as *const AudioUnitStream)).core_stream_data };
-                        assert!(data.default_input_listener.is_none());
                         if output_device.is_null() {
+                            let data =
+                                unsafe { &(*(stream as *const AudioUnitStream)).core_stream_data };
+                            assert!(data.default_input_listener.is_none());
                             assert!(data.input_alive_listener.is_some());
                             assert!(data.output_alive_listener.is_none());
                             assert!(data.default_output_listener.is_some());
                         } else {
-                            // Shared: one liveness listener, registered on the output side.
-                            assert!(data.input_alive_listener.is_none());
-                            assert_eq!(
-                                data.output_alive_listener.as_ref().map(|l| l.device),
-                                Some(device)
-                            );
+                            assert_shared_device_alive_listener(stream, device);
                         }
                     },
                 );
@@ -1234,8 +1242,8 @@ fn test_ops_one_direction_stream_operation<F>(
     );
 }
 
-// Input and output streams on the same device each get their own liveness listener, since
-// they have different client data. This is the negative control for the shared-listener path.
+// Each stream on the same device has its own liveness listener. A duplex stream
+// shares that listener between its input and output directions.
 #[test]
 #[ignore = "requires a device with both input and output, e.g. BlackHole"]
 fn test_ops_stream_init_explicit_same_device_separate_streams() {
@@ -1264,6 +1272,26 @@ fn test_ops_stream_init_explicit_same_device_separate_streams() {
                     channels: 1,
                     layout: ffi::CUBEB_LAYOUT_MONO,
                     ..Default::default()
+                };
+                let check_duplex = || {
+                    let input_device = test_object_id_to_devid(context, device, DeviceType::INPUT);
+                    let output_device =
+                        test_object_id_to_devid(context, device, DeviceType::OUTPUT);
+                    let mut input_params = params;
+                    let mut output_params = params;
+                    test_ops_stream_operation_on_context(
+                        "stream: duplex alongside separate same-device streams",
+                        context,
+                        input_device,
+                        &mut input_params,
+                        output_device,
+                        &mut output_params,
+                        256,
+                        Some(noop_data_callback),
+                        None,
+                        ptr::null_mut(),
+                        |stream| assert_shared_device_alive_listener(stream, device),
+                    );
                 };
                 // Reopen both streams to check listener cleanup in the same context.
                 for _ in 0..2 {
@@ -1302,6 +1330,7 @@ fn test_ops_stream_init_explicit_same_device_separate_streams() {
                                                 !is_input
                                             );
                                         }
+                                        check_duplex();
                                     },
                                 );
                             }
