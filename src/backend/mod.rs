@@ -3590,6 +3590,18 @@ impl<'ctx> CoreStreamData<'ctx> {
                 return false;
             }
         };
+        // CoreAudio reports clock domain 0 when it is unknown.
+        if input_domain == 0 || output_domain == 0 {
+            let same_device = self.input_device.id == self.output_device.id;
+            cubeb_log!(
+                "({:p}) Unknown clock domain (input: {}, output: {}), same_device={}.",
+                self.stm_ptr,
+                input_domain,
+                output_domain,
+                same_device
+            );
+            return same_device;
+        }
         input_domain == output_domain
     }
 
