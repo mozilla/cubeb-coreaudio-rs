@@ -90,6 +90,16 @@ const VPIO_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MACOS_KERNEL_MAJOR_VERSION_MONTEREY: u32 = 21;
 
+static AGGREGATE_DEVICE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_aggregate_device_enabled(enabled: bool) {
+    AGGREGATE_DEVICE_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+pub fn aggregate_device_enabled() -> bool {
+    AGGREGATE_DEVICE_ENABLED.load(Ordering::SeqCst)
+}
+
 // Global registry for tracking valid sync callback pointers.
 static SYNC_CALLBACK_REGISTRY: LazyLock<Mutex<HashSet<usize>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -3714,10 +3724,19 @@ impl<'ctx> CoreStreamData<'ctx> {
                 );
             }
             // Only use an aggregate device when the device are different.
-            self.has_input()
+            let aggregate_eligible = self.has_input()
                 && self.has_output()
                 && self.input_device.id != self.output_device.id
-                && !either_already_aggregate
+                && !either_already_aggregate;
+            if aggregate_eligible && !aggregate_device_enabled() {
+                cubeb_log!(
+                    "({:p}) Aggregate device disabled, using regular AudioUnits.",
+                    self.stm_ptr
+                );
+                false
+            } else {
+                aggregate_eligible
+            }
         };
 
         // Create an AudioUnit:
