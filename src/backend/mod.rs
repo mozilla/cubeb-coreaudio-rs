@@ -928,15 +928,19 @@ extern "C" fn audiounit_output_callback(
             output_frames as usize,
         );
         let buffered_input_frames = input_buffer_manager.available_frames_from_consumer();
+        // A reclocking resampler keeps its own input cushion and needs every buffered frame,
+        // including none, so it is never trimmed or padded with silence here.
+        let reclocking = stm.core_stream_data.reclocking;
         // Else if the input has buffered a lot already because the output started late, we
         // need to trim the input buffer
-        if prev_frames_written == 0 && buffered_input_frames > input_frames_needed {
+        if !reclocking && prev_frames_written == 0 && buffered_input_frames > input_frames_needed {
             input_buffer_manager.trim(input_frames_needed);
             let popped_frames = buffered_input_frames - input_frames_needed;
             cubeb_alog!("Dropping {} frames in input buffer.", popped_frames);
         }
 
-        let input_frames = if input_frames_needed > buffered_input_frames
+        let input_frames = if !reclocking
+            && input_frames_needed > buffered_input_frames
             && (stm.switching_device.load(Ordering::SeqCst)
                 || stm.reinit_pending.load(Ordering::SeqCst)
                 || stm.frames_read.load(Ordering::SeqCst) == 0)
@@ -3327,6 +3331,7 @@ struct CoreStreamData<'ctx> {
     aggregate_device: Option<AggregateDevice>,
     mixer: Option<Mixer>,
     resampler: Resampler,
+    reclocking: bool,
     // Stream creation parameters.
     input_stream_params: StreamParams,
     output_stream_params: StreamParams,
@@ -3370,6 +3375,7 @@ impl Default for CoreStreamData<'_> {
             aggregate_device: None,
             mixer: None,
             resampler: Resampler::default(),
+            reclocking: false,
             input_stream_params: StreamParams::from(ffi::cubeb_stream_params {
                 format: ffi::CUBEB_SAMPLE_FLOAT32NE,
                 rate: 0,
@@ -3441,6 +3447,7 @@ impl<'ctx> CoreStreamData<'ctx> {
             aggregate_device: None,
             mixer: None,
             resampler: Resampler::default(),
+            reclocking: false,
             input_stream_params: in_stm_params,
             output_stream_params: out_stm_params,
             input_dev_desc: AudioStreamBasicDescription::default(),
@@ -4408,10 +4415,9 @@ impl<'ctx> CoreStreamData<'ctx> {
 
         // Only reclock if there is an input and we couldn't use an aggregate device, and the
         // devices are not part of the same clock domain.
-        let reclock_policy = if self.aggregate_device.is_none()
-            && !using_voice_processing_unit
-            && !same_clock_domain
-        {
+        self.reclocking =
+            self.aggregate_device.is_none() && !using_voice_processing_unit && !same_clock_domain;
+        let reclock_policy = if self.reclocking {
             cubeb_log!(
                 "Reclocking duplex steam using_aggregate_device={} same_clock_domain={}",
                 self.aggregate_device.is_some(),
