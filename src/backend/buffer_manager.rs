@@ -167,7 +167,7 @@ pub struct BufferManager {
 impl BufferManager {
     pub fn new(
         format: SampleFormat,
-        buffer_size_frames: usize,
+        capacity_frames: usize,
         input_channel_count: usize,
         input_channels_to_ignore: usize,
         output_channel_count: usize,
@@ -176,9 +176,7 @@ impl BufferManager {
             (input_channels_to_ignore == 0 && input_channel_count == 1)
                 || input_channel_count >= input_channels_to_ignore + output_channel_count
         );
-        // 8 times the expected callback size, to handle the input callback being caled multiple
-        //   times in a row correctly.
-        let buffer_element_count = output_channel_count * buffer_size_frames * 8;
+        let buffer_element_count = output_channel_count * capacity_frames;
         match format {
             SampleFormat::S16LE | SampleFormat::S16BE | SampleFormat::S16NE => {
                 let ring = RingBuffer::<i16>::new(buffer_element_count);
@@ -404,7 +402,7 @@ mod tests {
             // Include remixing so both views count stored frames, not samples
             // or frames in the output format.
             for (input_channels, output_channels) in [(1, 1), (2, 2), (2, 1)] {
-                let mut buffer = BufferManager::new(format, 4, input_channels, 0, output_channels);
+                let mut buffer = BufferManager::new(format, 32, input_channels, 0, output_channels);
                 assert_eq!(buffer.available_frames_from_producer(), 0);
 
                 buffer.push_data(data, 4);

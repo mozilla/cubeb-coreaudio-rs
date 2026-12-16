@@ -86,6 +86,9 @@ const APPLE_STUDIO_DISPLAY_USB_ID: &str = "05AC:1114";
 const SAFE_MIN_LATENCY_FRAMES: u32 = 128;
 const SAFE_MAX_LATENCY_FRAMES: u32 = 512;
 
+// Stall tolerance of the input ring buffer, not latency.
+const INPUT_BUFFER_STALL_TOLERANCE_MS: f64 = 85.0;
+
 const VPIO_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MACOS_KERNEL_MAJOR_VERSION_MONTEREY: u32 = 21;
@@ -546,6 +549,13 @@ fn minimum_resampling_input_frames(
         return output_frames;
     }
     (input_rate * output_frames as f64 / output_rate).ceil() as usize
+}
+
+fn input_buffer_capacity_frames(input_rate: f64) -> usize {
+    // Eight callbacks of the expected size in a row, and at least the stall tolerance.
+    let stall_tolerance_frames =
+        (INPUT_BUFFER_STALL_TOLERANCE_MS * input_rate / 1000.0).ceil() as usize;
+    cmp::max(8 * SAFE_MAX_LATENCY_FRAMES as usize, stall_tolerance_frames)
 }
 
 fn audiounit_make_silent(io_data: &AudioBuffer) {
@@ -4081,7 +4091,7 @@ impl<'ctx> CoreStreamData<'ctx> {
             // the raw data taken from input callback.
             self.input_buffer_manager = Some(BufferManager::new(
                 self.input_stream_params.format(),
-                SAFE_MAX_LATENCY_FRAMES as usize,
+                input_buffer_capacity_frames(self.input_dev_desc.mSampleRate),
                 self.input_dev_desc.mChannelsPerFrame as usize,
                 self.input_dev_desc
                     .mChannelsPerFrame
